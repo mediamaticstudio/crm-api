@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     'django_crontab',
     'dashboard',
     'reports',
+    'requirements',
 ]
 
 MIDDLEWARE = [
@@ -78,7 +79,10 @@ ROOT_URLCONF = 'CRMProject.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [os.path.join(BASE_DIR, '..', 'crm-mms', 'dist')],
+        'DIRS': [
+            os.path.join(BASE_DIR, '..', 'public_html', 'crm.mediamaticstudio.com'), # Server
+            os.path.join(BASE_DIR, '..', '..', 'crm-mms', 'dist'),                  # Local Debug
+        ],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [

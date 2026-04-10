@@ -102,3 +102,17 @@ class LoginUser(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return self.email
+class ASCCredential(models.Model):
+    asc_code = models.CharField(max_length=100, unique=True)
+    username = models.CharField(max_length=100, unique=True)
+    password = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def save(self, *args, **kwargs):
+        # Hash password if it's not already hashed
+        if self.password and not self.password.startswith('pbkdf2_sha256$'):
+            self.password = make_password(self.password)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.username} ({self.asc_code})"

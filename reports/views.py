@@ -23,6 +23,13 @@ def apply_report_filters(queryset, request, include_unassigned=False, date_field
     if not include_unassigned:
         queryset = queryset.exclude(status='unassigned')
 
+    user = request.user
+    role = user.role.name if user and user.role else None
+
+    # If role is ADMIN, force filter by their own asc_code
+    if role == "ADMIN":
+        queryset = queryset.filter(Q(assigned_to__asc_code=user.asc_code) | Q(asc_code=user.asc_code))
+
     # Parameters
     status_filter = request.query_params.get('status') or request.query_params.get('disposition')
     asc_code = request.query_params.get('asc_code')
@@ -43,15 +50,21 @@ def apply_report_filters(queryset, request, include_unassigned=False, date_field
     if location:
         queryset = queryset.filter(assigned_to__asc_location__in=location.split(','))
         
-    if date_from and date_to:
-        filter_key = f"{date_field}__date__range"
-        queryset = queryset.filter(**{filter_key: [date_from, date_to]})
-    elif date_from:
-        filter_key = f"{date_field}__date"
-        queryset = queryset.filter(**{filter_key: date_from})
-    elif date_to:
-        filter_key = f"{date_field}__date"
-        queryset = queryset.filter(**{filter_key: date_to})
+    if date_from:
+        try:
+            dt_from = datetime.strptime(date_from, "%Y-%m-%d").date()
+            dt_start = timezone.make_aware(datetime.combine(dt_from, datetime.min.time()))
+            queryset = queryset.filter(**{f"{date_field}__gte": dt_start})
+        except Exception:
+            pass
+
+    if date_to:
+        try:
+            dt_to = datetime.strptime(date_to, "%Y-%m-%d").date()
+            dt_end = timezone.make_aware(datetime.combine(dt_to, datetime.max.time()))
+            queryset = queryset.filter(**{f"{date_field}__lte": dt_end})
+        except Exception:
+            pass
 
     return queryset
 
@@ -74,7 +87,11 @@ def get_filtered_agents(request):
     """
     Common helper to filter agents (LoginUser with role=AGENT)
     """
+    user = request.user
     agents = LoginUser.objects.filter(role__name='AGENT', is_active=True)
+    
+    if user and user.role and user.role.name == 'ADMIN':
+        agents = agents.filter(asc_code=user.asc_code)
     
     asc_code = request.query_params.get('asc_code')
     asc_name = request.query_params.get('asc_name')
@@ -316,7 +333,7 @@ class ASCWiseDetailedAPIView(GenericAPIView):
             total_assigned = leads_qs.count()
             followup = leads_qs.filter(status='followup').count()
             deal_won = leads_qs.filter(status='deal-won').count()
-            deal_lost = leads_qs.filter(status='deal-lost').count()
+            deal_lost = leads_qs.filter(status='sale-lost').count()
             
             # Use first agent's ASC name as representative
             rep_name = group_agents.first().asc_name if group_agents.exists() else "N/A"
@@ -343,17 +360,18 @@ class ExportReportsAPIView(APIView):
     """
     
     def get(self, request):
-        report_type = request.query_params.get('type', 'leads')
-        format_type = request.query_params.get('report_format') or request.query_params.get('format', 'csv')
+        report_type = request.query_params.get('type')
+        format_type = request.query_params.get('report_format') or request.query_params.get('format') or 'csv'
         
-        if report_type in ['leads', 'lead-reports', 'prospect-wise', 'followup-wise']:
-            return self._export_leads_report(request, format_type)
-        elif report_type in ['agents', 'agent-performance']:
+        if report_type in ['agents', 'agent-performance']:
             return self._export_agents_report(request, format_type)
-        elif report_type in ['dispositions', 'disposition-wise']:
-            return self._export_dispositions_report(request, format_type)
         elif report_type in ['ascs', 'asc-wise']:
             return self._export_ascs_report(request, format_type)
+        elif report_type in ['dispositions', 'disposition-wise']:
+            return self._export_dispositions_report(request, format_type)
+        else:
+            # Default to leads if unspecified or matching standard leads report types
+            return self._export_leads_report(request, format_type)
         
         return Response({"error": f"Invalid report type: {report_type}"}, status=400)
     
@@ -372,31 +390,25 @@ class ExportReportsAPIView(APIView):
                 
                 writer = csv.writer(response)
                 writer.writerow([
-                    'LEAD ID', 'NAME', 'EMAIL', 'PHONE', 'COMPANY',
-                    'REGION', 'STATUS', 'ASC CODE', 'ASC LOCATION',
-                    'ASSIGNED AGENT', 'LAST UPDATED', 'REMARKS'
+                    'LEAD ID', 'EMAIL & CONTACT', 'NAME', 'COMPANY',
+                    'ASC DETAILS', 'STATUS', 'ASSIGNED TO'
                 ])
                 
                 for lead in filters:
                     email = format_lead_data(lead.lead_emails)
                     phone = format_lead_data(lead.lead_phones)
-                    asc_code = lead.assigned_to.asc_code if lead.assigned_to else ""
-                    asc_location = lead.assigned_to.asc_location if lead.assigned_to else ""
-                    agent_email = lead.assigned_to.email if lead.assigned_to else ""
+                    contact_info = f"{email}\n{phone}" if email and phone else (email or phone or "N/A")
+                    asc_details = f"{lead.assigned_to.asc_code} - {lead.assigned_to.asc_location}" if lead.assigned_to else "Unassigned"
+                    agent_email = lead.assigned_to.email if lead.assigned_to else "N/A"
                     
                     writer.writerow([
                         f"#{lead.id}",
+                        contact_info,
                         lead.lead_name,
-                        email,
-                        phone,
-                        lead.lead_company or "",
-                        lead.lead_region or "",
+                        lead.lead_company or "N/A",
+                        asc_details,
                         lead.get_status_display(),
-                        asc_code,
-                        asc_location,
-                        agent_email,
-                        lead.status_updated_at.strftime("%Y-%m-%d %H:%M:%S"),
-                        lead.remarks or ""
+                        agent_email
                     ])
                 
                 return response
@@ -434,13 +446,15 @@ class ExportReportsAPIView(APIView):
             deal_won = leads_qs.filter(status='deal-won').count()
             deal_lost = leads_qs.filter(status='deal-lost').count()
             conversion = (deal_won / total * 100) if total > 0 else 0
-            data.append([agent.asc_name, agent.asc_code, agent.asc_location, total, followup, deal_won, deal_lost, f"{conversion:.1f}%"])
+            # Ensure nice name instead of raw asc_name which might be generic
+            agent_name = agent.email.split('@')[0].title().replace('.', ' ')
+            data.append([agent_name, agent.asc_code, agent.asc_location, total, followup, deal_won, deal_lost, f"{conversion:.1f}%"])
 
         if format_type == 'csv':
             response = HttpResponse(content_type='text/csv')
             response['Content-Disposition'] = f'attachment; filename="agent_performance_{datetime.now().strftime("%Y%m%d")}.csv"'
             writer = csv.writer(response)
-            writer.writerow(['Agent Name', 'ASC Code', 'Location', 'Assigned', 'Followup', 'Deal Won', 'Deal Lost', 'Conversion Rate'])
+            writer.writerow(['AGENT NAME', 'ASSIGNED', 'FOLLOWUP', 'SALE WON', 'DEAL LOST', 'CONVERSION RATE'])
             writer.writerows(data)
             return response
         return Response({"agents": data})
@@ -449,7 +463,18 @@ class ExportReportsAPIView(APIView):
         leads_qs = Lead.objects.filter(is_active=True)
         leads_qs = apply_report_filters(leads_qs, request)
         total_leads = leads_qs.count()
-        status_map = {"deal-won": "Interested", "deal-lost": "Not Interested", "followup": "Call Back", "dnd": "Wrong Number", "prospect": "Prospect", "unassigned": "Unassigned", "assigned": "Assigned", "completed": "Completed"}
+        status_map = {
+            "deal-won": "Deal Won", 
+            "deal-lost": "Sale Lost", 
+            "followup": "Call Back / Follow Up", 
+            "dnd": "DND", 
+            "prospect": "Prospect", 
+            "unassigned": "Unassigned", 
+            "assigned": "Assigned", 
+            "completed": "Completed",
+            "invalid": "Invalid",
+            "re-research": "Re-Research"
+        }
         
         data = []
         for status_code, display in status_map.items():
@@ -500,36 +525,11 @@ class PrintReportAPIView(APIView):
     API to return a printer-friendly HTML version of the report
     """
     def get(self, request):
-        report_type = request.query_params.get('type', 'leads')
+        report_type = request.query_params.get('type')
         
-        # Standard Lead Report Printing logic
-        if report_type in ['leads', 'lead-reports', 'prospect-wise', 'followup-wise']:
-            leads = Lead.objects.filter(is_active=True).select_related('assigned_to')
-            leads = apply_report_filters(leads, request)
-            
-            # Additional pre-filtering for specific status tabs
-            if report_type == 'prospect-wise':
-                leads = leads.filter(status='prospect')
-            elif report_type == 'followup-wise':
-                leads = leads.filter(status='followup')
-
-            headers = ["ID", "Name", "Email", "Phone", "Status", "ASC"]
-            rows = []
-            for lead in leads:
-                rows.append([
-                    f"#{lead.id}",
-                    lead.lead_name,
-                    format_lead_data(lead.lead_emails),
-                    format_lead_data(lead.lead_phones),
-                    lead.get_status_display(),
-                    f"{lead.assigned_to.asc_code} ({lead.assigned_to.asc_location})" if lead.assigned_to else "N/A"
-                ])
-            title = report_type.replace('-', ' ').title()
-            return self._render_print_table(f"{title} Report", headers, rows)
-        
-        elif report_type in ['agents', 'agent-performance']:
+        if report_type in ['agents', 'agent-performance']:
             agents = get_filtered_agents(request)
-            headers = ["Agent Name", "ASC Code", "Assigned", "Followup", "Won", "Lost", "Rate"]
+            headers = ["AGENT NAME", "ASSIGNED", "FOLLOWUP", "SALE WON", "DEAL LOST", "CONVERSION RATE"]
             rows = []
             for agent in agents:
                 leads_qs = Lead.objects.filter(assigned_to=agent, is_active=True)
@@ -539,38 +539,55 @@ class PrintReportAPIView(APIView):
                 won = leads_qs.filter(status='deal-won').count()
                 lost = leads_qs.filter(status='deal-lost').count()
                 rate = f"{(won/total*100) if total > 0 else 0:.1f}%"
-                rows.append([agent.email.split('@')[0], agent.asc_code, total, followup, won, lost, rate])
-            return self._render_print_table("Agent Performance Report", headers, rows)
-        
-        elif report_type in ['ascs', 'asc-wise']:
-            ascs = get_filtered_agents(request)
-            unique_ascs = ascs.values('asc_code', 'asc_location').distinct().order_by('asc_code')
-            headers = ["ASC Code", "ASC Name", "Location", "Total Assigned", "Followup", "Deal Won", "Deal Lost"]
+                agent_display_name = agent.email.split('@')[0].title().replace('.', ' ')
+                rows.append([agent_display_name, total, followup, won, lost, rate])
+            
+            # Add dynamic title based on location if provided
+            loc = request.query_params.get('location', '')
+            asc_code = request.query_params.get('asc_code', '')
+            final_title = f"ASC Performance Report: {asc_code} ({loc})" if asc_code else "Agent Performance Report"
+            return self._render_print_table(final_title, headers, rows)
+
+        # Standard Lead Report Printing logic
+        elif report_type in ['leads', 'lead-reports', 'prospect-wise', 'followup-wise'] or report_type is None:
+            leads = Lead.objects.filter(is_active=True).select_related('assigned_to')
+            leads = apply_report_filters(leads, request)
+            
+            # Additional pre-filtering for specific status tabs
+            if report_type == 'prospect-wise':
+                leads = leads.filter(status='prospect')
+            elif report_type == 'followup-wise':
+                leads = leads.filter(status='followup')
+
+            headers = ["LEAD ID", "EMAIL & CONTACT", "NAME", "COMPANY", "ASC DETAILS", "STATUS", "ASSIGNED TO"]
             rows = []
-            for asc_info in unique_ascs:
-                code = asc_info['asc_code']
-                loc = asc_info['asc_location']
-                group_agents = LoginUser.objects.filter(asc_code=code, asc_location=loc, role__name='AGENT', is_active=True)
-                leads_qs = Lead.objects.filter(assigned_to__in=group_agents, is_active=True)
-                leads_qs = apply_report_filters(leads_qs, request)
+            for lead in leads:
+                email = format_lead_data(lead.lead_emails)
+                phone = format_lead_data(lead.lead_phones)
+                contact_info = f"{email} | {phone}" if email and phone else (email or phone or "N/A")
+                asc_details = f"{lead.assigned_to.asc_code} - {lead.assigned_to.asc_location}" if lead.assigned_to else "Unassigned"
+                agent_email = lead.assigned_to.email if lead.assigned_to else "N/A"
                 
-                total = leads_qs.count()
-                followup = leads_qs.filter(status='followup').count()
-                won = leads_qs.filter(status='deal-won').count()
-                lost = leads_qs.filter(status='deal-lost').count()
-                name = group_agents.first().asc_name if group_agents.exists() else "N/A"
-                
-                rows.append([code, name, loc, total, followup, won, lost])
-            return self._render_print_table("ASC Wise Detailed Report", headers, rows)
+                rows.append([
+                    f"#{lead.id}",
+                    contact_info,
+                    lead.lead_name,
+                    lead.lead_company or "N/A",
+                    asc_details,
+                    lead.get_status_display(),
+                    agent_email
+                ])
+            title = (report_type or "Leads").replace('-', ' ').title()
+            return self._render_print_table(f"{title} Report", headers, rows)
         
         elif report_type in ['dispositions', 'disposition-wise']:
             leads_qs = Lead.objects.filter(is_active=True)
             leads_qs = apply_report_filters(leads_qs, request)
             total_leads = leads_qs.count()
             status_map = {
-                "deal-won": "Interested", "deal-lost": "Not Interested", "followup": "Call Back", 
-                "dnd": "Wrong Number", "prospect": "Prospect", "unassigned": "Unassigned", 
-                "assigned": "Assigned", "completed": "Completed"
+                "deal-won": "Deal Won", "deal-lost": "Sale Lost", "followup": "Call Back / Follow Up", 
+                "dnd": "DND", "prospect": "Prospect", "unassigned": "Unassigned", 
+                "assigned": "Assigned", "completed": "Completed", "invalid": "Invalid", "re-research": "Re-Research"
             }
             headers = ["Disposition", "Count", "Percentage"]
             rows = []

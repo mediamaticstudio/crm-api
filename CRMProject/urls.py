@@ -30,6 +30,7 @@ urlpatterns = [
     path("api/crm/", include("crmapp.urls")),
     path("api/reports/", include("reports.urls")),
     path("api/dashboard/", include("dashboard.urls")),
+    path("api/requirements/", include("requirements.urls")),
 
 
     # JWT Auth APIs

@@ -19,47 +19,54 @@ from configurations.models import Lead
 from rest_framework import status
 from rest_framework import status as sts
 VOICEMAIL_LIKE_STATUSES = {
-                "voicemail",
-                "direct-voicemail",
-                "general-voicemail",
-                "fax-tone",
-                "disconnected",
-                "receptionist",
-                "unanswered",
-                "call-failed",
-                "spam-blocked",
-                "not-accepting",
-                "hung-up",
-            }
+    "voicemail",
+    "direct-voicemail",
+    "general-voicemail",
+    "fax-tone",
+    "disconnected",
+    "receptionist",
+    "unanswered",
+    "call-failed",
+    "spam-blocked",
+    "not-accepting",
+    "not-in-service",
+    "wrong-number",
+    "invalid",
+    "duplicate",
+    "dnd",
+    "language-barrier", # Language barrier is a no-connect attempt for lead flow
+}
+
 CONNECT_STATUSES = {
-            "email-request",
-            "not-interested",
-            "callback",
-            "interested",
-            "language-barrier",
-            "hung-up",
-            "followup",
-            "wrong-number",
-            "converted",
-        }
+    "email-request",
+    "not-interested",
+    "callback",
+    "interested",
+    "hung-up",
+    "followup",
+    "converted",
+}
 
 NON_CONNECT_STATUSES = {
-            "fax-tone",
-            "voicemail",
-            "direct-voicemail",
-            "general-voicemail",
-            "not-in-service",
-            "disconnected",
-            "receptionist",
-            "unanswered",
-            "call-failed",
-            "spam-blocked",
-            "not-accepting",
-            "dnd",
-            "duplicate",
-            "invalid",
-        }
-INVALID_STATUSES = { "duplicate", "disconnected"}
+    "fax-tone",
+    "voicemail",
+    "direct-voicemail",
+    "general-voicemail",
+    "not-in-service",
+    "disconnected",
+    "receptionist",
+    "unanswered",
+    "call-failed",
+    "spam-blocked",
+    "not-accepting",
+    "dnd",
+    "duplicate",
+    "invalid",
+    "wrong-number",
+    "language-barrier",
+}
+
+INVALID_STATUSES = { "duplicate", "disconnected", "not-in-service", "invalid", "wrong-number", "fax-tone"}
 RE_RESEARCH_STATUSES = {"not-in-service", "invalid", "wrong-number", "fax-tone"}
 
 # ================= UTILITY FUNCTIONS =================
@@ -110,7 +117,8 @@ def calculate_lead_status(phones, current_status, tracking, general_remarks=""):
     elif any(p.get("status") == "not-interested" for p in phones):
         new_status = "sale-lost"
     elif any(p.get("status") == "converted" for p in phones):
-        new_status = "deal-won"
+        # Do not change the overall bucket for Sale Won
+        new_status = current_status
     elif all(p.get("status") in INVALID_STATUSES for p in phones):
         new_status = "invalid"    
     elif "callback" in phone_statuses or "followup" in phone_statuses:
@@ -136,13 +144,24 @@ def calculate_lead_status(phones, current_status, tracking, general_remarks=""):
             elif current_status == "completed":
                 voicemail_count = 3
 
-        voicemail_tracking = tracking.get("voicemail") or []
-        
-        # 12-hour enforcement
-        if voicemail_tracking:
-            last_entry = voicemail_tracking[-1]
+        v_track = tracking.get("voicemail")
+        if v_track:
+            last_entry = v_track[-1]
             dt_str = last_entry.get("datetime") or last_entry.get("date")
-            if dt_str:
+        else:
+            # Check combined history for any no-connect like entry
+            all_no_connect_dates = []
+            for ns in NON_CONNECT_STATUSES:
+                for ent in tracking.get(ns, []):
+                    d = ent.get("datetime") or ent.get("date")
+                    if d: all_no_connect_dates.append(d)
+            if all_no_connect_dates:
+                dt_str = sorted(all_no_connect_dates)[-1]
+            else:
+                dt_str = None
+
+        # 12-hour enforcement
+        if dt_str:
                 last_time = parse_datetime(dt_str)
                 if last_time:
                     if timezone.is_naive(last_time):
@@ -158,17 +177,16 @@ def calculate_lead_status(phones, current_status, tracking, general_remarks=""):
         else:
             new_status = "completed"
 
-        tracking.setdefault("voicemail", [])
-        tracking["voicemail"].append({
-            "datetime": timezone.now().isoformat(),
-            "remarks": general_remarks or "Voicemail-like status update"
-        })
+        # We don't append to a generic 'voicemail' list anymore to avoid ambiguity
+        # Specific keys like 'unanswered' or 'language-barrier' will be used in loop below
         tracking["voicemail_count"] = voicemail_count + 1
 
     # 3. Track History
     for phone in phones:
         st = phone.get("status")
-        if not st or st in VOICEMAIL_LIKE_STATUSES: continue
+        # Record history if the status was updated/changed in this request
+        if not st or not phone.get("_updated"): 
+            continue
         
         tracking.setdefault(st, [])
         if not isinstance(tracking[st], list): tracking[st] = []
@@ -201,7 +219,7 @@ class LeadDetailView(GenericAPIView):
         if pk:
             # GET single lead
             try:
-                lead = Lead.objects.select_related("assigned_to").only(
+                lead = Lead.objects.select_related("assigned_to", "language").only(
                     "id",
                     "lead_name",
                     "lead_emails",
@@ -212,7 +230,9 @@ class LeadDetailView(GenericAPIView):
                     "lead_designation",
                     "lead_address",
                     "status","remarks",
+                    "other_lead_info",
                     "assigned_to__asc_name",
+                    "language__name",
                 ).get(id=pk, is_active=True)
                 # Optimization: Combined exclusion and value list
                 company_lead_ids = list(
@@ -280,6 +300,8 @@ class LeadDetailView(GenericAPIView):
                     "remarks": lead.remarks,
                     "status": lead.status,
                     "asc_location": lead.asc_location,
+                    "language": lead.language.name if lead.language else "General",
+                    "other_lead_info": lead.other_lead_info,
                     "assigned_to": lead.assigned_to.asc_name if lead.assigned_to else None,
                 }
                 CALL_STATUS_FLOW = [
@@ -289,6 +311,8 @@ class LeadDetailView(GenericAPIView):
                     ("prospect", "Prospect"),
                     ("not-interested", "Not Interested"),
                     ("dnd", "DND"),
+                    ("wrong-number", "Wrong Number"),
+                    ("language-barrier", "Language Barrier"),
                 ]
 
                 tracking_data = []
@@ -341,9 +365,13 @@ class LeadDetailView(GenericAPIView):
         asc_location_filter = request.GET.get("asc_location")
 
         if role == "AGENT":
-
             leads = Lead.objects.filter(
                 assigned_to=user,
+                is_active=True
+            )
+        elif role in ["ADMIN", "SUPERVISOR"]:
+            leads = Lead.objects.filter(
+                Q(assigned_to__asc_code=user.asc_code) | Q(asc_code=user.asc_code),
                 is_active=True
             )
         else:
@@ -450,7 +478,8 @@ class LeadDetailView(GenericAPIView):
         if designation:
             leads = leads.filter(lead_designation__icontains=designation)
         
-            leads = leads.filter(lead_phones__icontains=f'"status": "{phone_status_filter}"')
+        if phone_status_filter:
+            leads = leads.filter(lead_phones__icontains=phone_status_filter)
         
         if asc_location_filter:
             leads = leads.filter(asc_location=asc_location_filter)
@@ -515,7 +544,7 @@ class LeadDetailView(GenericAPIView):
 
 
         leads = leads.order_by("-status_updated_at", "id").select_related(
-            "assigned_to"
+            "assigned_to", "language"
         ).only(
             "id",
             "lead_name",
@@ -528,7 +557,9 @@ class LeadDetailView(GenericAPIView):
             "lead_address",
             "status",
             "remarks",
+            "other_lead_info",
             "assigned_to__asc_name",
+            "language__name",
         )
         
 
@@ -573,7 +604,9 @@ class LeadDetailView(GenericAPIView):
                 "lead_address": lead.lead_address,
                 "status": lead.status,
                 "remarks": lead.remarks,
+                "other_lead_info": lead.other_lead_info,
                 "asc_location": lead.asc_location,
+                "language": lead.language.name if lead.language else "General",
                 "status_updated_at": lead.status_updated_at,
                 "assigned_to": (
                     f"{lead.assigned_to.asc_name} "
@@ -705,8 +738,23 @@ class LeadDetailView(GenericAPIView):
         
     def put(self, request, pk=None):
         try:
+            user = request.user
             lead = Lead.objects.get(id=pk, is_active=True)
-            if lead.status == 'unassigned':
+
+            # Admin-level data isolation for updates
+            if user and user.role and user.role.name in ["ADMIN", "SUPERVISOR"]:
+                # Check if lead belongs to their branch (either by tag or by assignment)
+                from django.db.models import Q
+                belongs_to_branch = (lead.asc_code == user.asc_code) or \
+                                   (lead.assigned_to and lead.assigned_to.asc_code == user.asc_code)
+                
+                if not belongs_to_branch:
+                    return Response(
+                        {"error": "You do not have permission to access or update this lead."},
+                        status=sts.HTTP_403_FORBIDDEN
+                    )
+
+            if lead.status == 'unassigned' and user.role.name not in ["ADMIN", "SUPERADMIN"]:
                 return Response(
                     {"error": "Cannot update unassigned lead. Please assign it first."},
                     status=sts.HTTP_400_BAD_REQUEST
@@ -737,6 +785,8 @@ class LeadDetailView(GenericAPIView):
         raw_phones = request.data.get("lead_phones")
         raw_address = request.data.get("lead_address")
         general_remarks = request.data.get("remarks", "")
+        selected_packages = request.data.get("selected_packages")
+        package_billing = request.data.get("package_billing")
 
         # ================= SAVE RAW AS-IS =================
         if raw_emails is not None:
@@ -777,8 +827,14 @@ class LeadDetailView(GenericAPIView):
                 old_p_status = old_p.get("status")
                 if old_p_status != new_p_status:
                     phone["call_count"] = old_p.get("call_count", 0) + 1
+                    phone["_updated"] = True
                 else:
                     phone["call_count"] = old_p.get("call_count", 0)
+            
+            # For voicemail-like or email-request, we still might want to track if it's updated
+            old_p = old_phone_map.get(phone_no, {})
+            if old_p.get("status") != new_p_status:
+                phone["_updated"] = True
 
         lead.remarks = general_remarks
 
@@ -793,10 +849,22 @@ class LeadDetailView(GenericAPIView):
 
         # ================= SAVE =================
         lead.lead_emails = raw_emails if raw_emails is not None else lead.lead_emails
+        
+        # Strip internal flags before saving
+        for p in phones:
+            p.pop("_updated", None)
+            
         lead.lead_phones = phones
         lead.lead_address = raw_address if raw_address is not None else lead.lead_address
         lead.lead_website = request.data.get("lead_website", lead.lead_website)
         lead.lead_designation = request.data.get("lead_designation", lead.lead_designation)
+        
+        language_name = request.data.get("language")
+        if language_name:
+            from configurations.models import Language
+            language_obj, _ = Language.objects.get_or_create(name=language_name)
+            lead.language = language_obj
+            
         lead.status = new_status
         lead.status_tracking = tracking
         lead.status_updated_at = timezone.now()
@@ -822,6 +890,14 @@ class LeadDetailView(GenericAPIView):
                     duplicate_records.append(rec)
         lead.duplicate_leads = duplicate_records
         # ------------------------------------
+
+        if selected_packages is not None or package_billing is not None:
+            info = dict(lead.other_lead_info) if lead.other_lead_info else {}
+            if selected_packages is not None:
+                info["selected_packages"] = selected_packages
+            if package_billing is not None:
+                info["package_billing"] = package_billing
+            lead.other_lead_info = info
 
         lead.save()
 
@@ -875,12 +951,24 @@ class LeadGetView(GenericAPIView):
             }, status=status.HTTP_200_OK)
 
         # 3 Get new unassigned lead
+        from datetime import timedelta
+        yesterday_date = timezone.now().date() - timedelta(days=1)
+
         leads_qs = Lead.objects.filter(
-            status="unassigned",
+            Q(status="unassigned") | Q(status__in=["second-attempt", "third-attempt"]),
             is_active=True
+        ).exclude(
+            status__in=["second-attempt", "third-attempt"],
+            status_updated_at__date__gte=yesterday_date
         )
         if user.asc_location:
-            leads_qs = leads_qs.filter(asc_location=user.asc_location)
+            leads_qs = leads_qs.filter(Q(asc_location=user.asc_location) | Q(asc_location__isnull=True) | Q(asc_location=""))
+            
+        # Optional: Filter by specific language if provided
+        language_name = request.data.get("language")
+        if language_name and str(language_name).strip().lower() != "general":
+            leads_qs = leads_qs.filter(language__name__iexact=str(language_name).strip())
+
         
         lead = leads_qs.first()
 
@@ -926,8 +1014,13 @@ class LeadCountView(GenericAPIView):
 
         # Role-aware scoping (match dashboard behavior)
         leads = Lead.objects.filter(is_active=True)
-        if role in ["ADMIN", "SUPERVISOR"]:
-            leads = leads.filter(assigned_to__asc_code=getattr(user, "asc_code", None))
+        if role == "SUPERADMIN":
+            pass # Keep all leads
+        elif role in ["ADMIN", "SUPERVISOR"]:
+            leads = leads.filter(
+                Q(assigned_to__asc_code=getattr(user, "asc_code", None)) | 
+                Q(asc_code=getattr(user, "asc_code", None))
+            )
         else:
             leads = leads.filter(assigned_to=user)
         leads = leads.only("id", "lead_phones", "status_tracking", "status")
@@ -1077,6 +1170,7 @@ class LeadCreateView(GenericAPIView):
                 remarks=data.get("remarks"),
                 assigned_to=assigned_to,
                 assigned_at=timezone.now() if assigned_to else None,
+                asc_code=user.asc_code if role == "ADMIN" else None,
             )
 
             return Response(

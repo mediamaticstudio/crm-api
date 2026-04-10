@@ -3,7 +3,8 @@ import csv
 import re
 from django.http import HttpResponse
 from rest_framework.generics import GenericAPIView
-from .models import Lead
+from .models import Lead, Language, Package, RequirementForm
+from .serializers import PackageSerializer, RequirementFormSerializer
 import io
 import json
 import openpyxl
@@ -51,20 +52,24 @@ class LeadCSVExportView(GenericAPIView):
         writer.writerow([
             "id",
             "lead_name",
-            "lead_email",
-            "lead_phone",
+            "lead_emails",
+            "lead_phones",
             "lead_company",
             "lead_region",
             "lead_address",
             # "status",
         ])
 
-        for lead in Lead.objects.all():
+        queryset = Lead.objects.all()
+        if request.user.role.name == "ADMIN":
+            queryset = queryset.filter(assigned_to__asc_code=request.user.asc_code)
+        
+        for lead in queryset:
             writer.writerow([
                 lead.id,
                 lead.lead_name,
-                lead.lead_email,
-                lead.lead_phone,
+                lead.lead_emails,
+                lead.lead_phones,
                 lead.lead_company,
                 lead.lead_region,
                 lead.lead_address,
@@ -109,6 +114,9 @@ class LeadCSVImportView(GenericAPIView):
     def post(self, request):
         file = request.FILES.get("file")
         asc_location = request.data.get("asc_location")
+        language_name = request.data.get("language", "General")
+        language_obj, _ = Language.objects.get_or_create(name=language_name)
+        import_time = timezone.now()
 
         if not file:
             return Response(
@@ -130,7 +138,21 @@ class LeadCSVImportView(GenericAPIView):
                     decoded_file = file.read().decode("latin-1")
                 
                 io_string = io.StringIO(decoded_file)
-                reader = csv.DictReader(io_string)
+                
+                # Detect delimiter (comma vs tab vs semicolon)
+                delimiter = ','
+                try:
+                    if decoded_file:
+                        dialect = csv.Sniffer().sniff(decoded_file[:2048])
+                        delimiter = dialect.delimiter
+                except Exception:
+                    # Fallback detection
+                    if '\t' in decoded_file[:500]:
+                        delimiter = '\t'
+                    elif ';' in decoded_file[:500]:
+                        delimiter = ';'
+
+                reader = csv.DictReader(io_string, delimiter=delimiter)
                 rows = list(reader)
             except Exception as e:
                 return Response({"status": "error", "message": f"Error reading CSV: {str(e)}"}, status=400)
@@ -155,8 +177,8 @@ class LeadCSVImportView(GenericAPIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        created, skipped = 0, 0
-        skip_reasons = {"missing_data": 0, "duplicates": 0}
+        created, updated, skipped = 0, 0, 0
+        skip_reasons = {"missing_data": 0}
         print("HEADERS:", rows[0].keys())
 
         for row in rows:
@@ -178,6 +200,7 @@ class LeadCSVImportView(GenericAPIView):
             website = str(row.get("website") or "").strip()
             designation = str(row.get("designation") or "").strip()
             region = str(row.get("city") or row.get("country") or "").strip()
+            address = str(row.get("address") or row.get("lead_address") or "").strip()
 
             # ---------------- EMAILS (MERGE MULTIPLE) ----------------
             email_fields = [
@@ -208,18 +231,20 @@ class LeadCSVImportView(GenericAPIView):
                 if p:
                     phone_list.extend(normalize_list(str(p)))
 
-            # CLEAN + DUPLICATE CHECK
+            # CLEAN + FIND EXISTING
             phones = []
-            is_duplicate = False
+            existing_lead = None
 
             for phone in phone_list:
                 clean_phone = re.sub(r'[^0-9+]', '', str(phone))
                 if not clean_phone:
                     continue
 
-                if Lead.objects.filter(lead_phones__contains=[{"phone": clean_phone}]).exists():
-                    is_duplicate = True
-                    break
+                if not existing_lead:
+                    existing_lead = Lead.objects.filter(
+                        lead_phones__contains=[{"phone": clean_phone}],
+                        is_active=True
+                    ).first()
 
                 phones.append({
                     "type": "mobile",
@@ -228,15 +253,25 @@ class LeadCSVImportView(GenericAPIView):
                     "call_count": 0
                 })
 
+            # ---------------- UPDATE OR CREATE ----------------
+            if existing_lead:
+                if address:
+                    existing_lead.lead_address = {"street": address}
+                if company:
+                    existing_lead.lead_company = company
+                if designation:
+                    existing_lead.lead_designation = designation
+                if region:
+                    existing_lead.lead_region = region
+                
+                existing_lead.save()
+                updated += 1
+                continue
+
             # ---------------- SKIP CONDITIONS ----------------
             if not name or not phones:
                 skipped += 1
                 skip_reasons["missing_data"] += 1
-                continue
-
-            if is_duplicate:
-                skipped += 1
-                skip_reasons["duplicates"] += 1
                 continue
 
             # ---------------- LINKS ----------------
@@ -257,7 +292,7 @@ class LeadCSVImportView(GenericAPIView):
                 "website", "designation", "business_email", "personal_email",
                 "person_personal_email", "contacnumber", "person_phone",
                 "company_phones", "city", "country",
-                "linkedin_url", "person_linkedin_url"
+                "linkedin_url", "person_linkedin_url", "address", "lead_address"
             }
 
             other_info = {}
@@ -267,6 +302,10 @@ class LeadCSVImportView(GenericAPIView):
                     other_info[key] = value
 
             # ---------------- CREATE LEAD ----------------
+            import_asc_code = None
+            if request.user.role.name == "ADMIN":
+                import_asc_code = request.user.asc_code
+
             Lead.objects.create(
                 lead_name=name,
                 lead_phones=phones,
@@ -276,9 +315,13 @@ class LeadCSVImportView(GenericAPIView):
                 lead_designation=designation,
                 lead_region=region,
                 asc_location=asc_location,
+                asc_code=import_asc_code,
+                language=language_obj,
                 other_links=other_links,
                 other_lead_info=other_info,
-                status="unassigned"
+                lead_address={"street": address},
+                status="unassigned",
+                import_batch=import_time
             )
 
             created += 1
@@ -286,12 +329,12 @@ class LeadCSVImportView(GenericAPIView):
         return Response(
             {
                 "status": "success",
-                "message": f"Import completed: {created} created, {skipped} skipped.",
+                "message": f"Import completed: {created} created, {updated} updated, {skipped} skipped.",
                 "details": {
                     "created": created,
+                    "updated": updated,
                     "skipped_total": skipped,
                     "reason_missing_name_or_phone": skip_reasons["missing_data"],
-                    "reason_duplicate_phone_number": skip_reasons["duplicates"]
                 }
             },
             status=status.HTTP_201_CREATED
@@ -323,6 +366,9 @@ class LoginUserListView(GenericAPIView):
                 })
 
             users = LoginUser.objects.filter(is_active=True).exclude(role__name="SUPERADMIN")
+            
+            if request.user.role.name == "ADMIN":
+                users = users.filter(asc_code=request.user.asc_code)
             
             # If the requester is an ADMIN, they should not see other ADMINs
             logged_in_role = request.GET.get("logged_in_role", "").upper()
@@ -460,11 +506,15 @@ class LoginUserListView(GenericAPIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
+            user_asc_code = data.get("asc_code")
+            if request.user.role.name == "ADMIN":
+                user_asc_code = request.user.asc_code
+
             user = LoginUser.objects.create(
                 email=data.get("email"),
                 phone_no=data.get("phone_no"),
                 asc_name=data.get("asc_name"),
-                asc_code=data.get("asc_code"),
+                asc_code=user_asc_code,
                 asc_location=data.get("asc_location"),
                 password=make_password(data.get("password")),
                 role=role,
@@ -516,7 +566,10 @@ class LoginUserListView(GenericAPIView):
             user.email = data.get("email", user.email)
             user.phone_no = data.get("phone_no", user.phone_no)
             user.asc_name = data.get("asc_name", user.asc_name)
-            user.asc_code = data.get("asc_code", user.asc_code)
+            
+            if request.user.role.name != "ADMIN":
+                user.asc_code = data.get("asc_code", user.asc_code)
+            
             user.asc_location = data.get("asc_location", user.asc_location)
             user.is_active = data.get("is_active", user.is_active)
 
@@ -590,6 +643,9 @@ class ASCFilterListView(GenericAPIView):
         # Base queryset for filter options: active users, excluding SUPERADMIN
         base_qs = LoginUser.objects.filter(is_active=True).exclude(role__name="SUPERADMIN")
         
+        if request.user.role.name == "ADMIN":
+            base_qs = base_qs.filter(asc_code=request.user.asc_code)
+        
         # If logged in as ADMIN, also exclude other ADMINs from filter options
         if logged_in_role == "ADMIN":
             base_qs = base_qs.exclude(role__name="ADMIN")
@@ -655,6 +711,59 @@ class AgentCSVUpdateView(GenericAPIView):
             rows = list(csv.DictReader(io.StringIO(decoded)))
         except Exception as e:
             return Response({"status": "error", "message": str(e)}, status=400)
+
+
+class PackageListView(GenericAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = PackageSerializer
+
+    def get(self, request):
+        packages = Package.objects.all().order_by('id')
+        serializer = self.serializer_class(packages, many=True)
+        return Response({
+            "status": "success",
+            "data": serializer.data
+        }, status=status.HTTP_200_OK)
+
+class RequirementFormView(GenericAPIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated]
+    serializer_class = RequirementFormSerializer
+
+    def get(self, request):
+        lead_id = request.GET.get("lead_id")
+        package_id = request.GET.get("package_id")
+        
+        if not lead_id or not package_id:
+            return Response({"status": "error", "message": "lead_id and package_id required"}, status=400)
+            
+        requirement = RequirementForm.objects.filter(lead_id=lead_id, package_id=package_id).first()
+        if not requirement:
+            return Response({"status": "error", "message": "Not found"}, status=200, data={"data": None})
+            
+        serializer = self.serializer_class(requirement)
+        return Response({"status": "success", "data": serializer.data})
+
+    def post(self, request):
+        lead_id = request.data.get("lead")
+        package_id = request.data.get("package")
+        form_data = request.data.get("form_data")
+        
+        if not lead_id or not package_id:
+            return Response({"status": "error", "message": "lead and package required"}, status=400)
+
+        requirement, created = RequirementForm.objects.update_or_create(
+            lead_id=lead_id,
+            package_id=package_id,
+            defaults={"form_data": form_data}
+        )
+        
+        serializer = self.serializer_class(requirement)
+        return Response({
+            "status": "success",
+            "message": "Requirement saved successfully",
+            "data": serializer.data
+        })
 
         created = 0
         updated = 0
@@ -793,6 +902,7 @@ class AgentCSVUpdateView(GenericAPIView):
                 designation = row.get("Designation")
                 email_raw = row.get("Email") or row.get("Emails") or row.get("business_email")
                 website_raw = row.get("Website") or row.get("Lead Website") or row.get("website")
+                address_raw = row.get("Address") or row.get("Lead Address") or row.get("address")
 
                 email = str(email_raw).strip() if email_raw else None
                 website = str(website_raw).strip() if website_raw else None
@@ -836,6 +946,7 @@ class AgentCSVUpdateView(GenericAPIView):
                         lead_emails=[{"type": "office", "email": email}] if email else [],
                         lead_website=website,
                         lead_phones=[phone_entry],
+                        lead_address={"street": str(address_raw).strip()} if address_raw else {},
                         status=lead_status,
                         status_tracking=tracking,
                         assigned_to=assigned_user
@@ -883,6 +994,9 @@ class AgentCSVUpdateView(GenericAPIView):
                     lead.lead_emails = [{"type": "office", "email": email}]
                 if website and not lead.lead_website:
                     lead.lead_website = website
+                
+                if address_raw and not lead.lead_address:
+                    lead.lead_address = {"street": str(address_raw).strip()}
 
                 lead.assigned_to = assigned_user
                 lead.lead_phones = phones
@@ -905,3 +1019,56 @@ class AgentCSVUpdateView(GenericAPIView):
             "duplicate_rows": duplicate_rows
         })
 
+
+class LeadImportSummaryView(GenericAPIView):
+    authentication_classes = [JWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        base_qs = Lead.objects.filter(is_active=True, import_batch__isnull=False)
+        
+        # Branch-level isolation
+        role = user.role.name if user.role else None
+        if role in ["ADMIN", "SUPERVISOR"]:
+            base_qs = base_qs.filter(Q(asc_code=user.asc_code) | Q(assigned_to__asc_code=user.asc_code))
+        elif role == "AGENT":
+            base_qs = base_qs.filter(assigned_to=user)
+        # SUPERADMIN sees all
+
+        # Group by import_batch and language
+        from django.db.models import Count, Case, When, IntegerField
+        summary = (
+            base_qs.values('import_batch', 'language__name')
+            .annotate(
+                count=Count('id'),
+                # A batch is "unassigned" if EVERY lead in it is unassigned.
+                # If there's at least one lead that IS NOT unassigned, it's partially or fully assigned (green/orange).
+                unassigned_count=Count(Case(When(status='unassigned', then=1), output_field=IntegerField())),
+            )
+            .order_by('-import_batch')
+        )
+
+        data = []
+        for item in summary:
+            # logic: 
+            # If unassigned_count == count -> RED (all unassigned)
+            # If 0 < unassigned_count < count -> ORANGE (partially assigned)
+            # If unassigned_count == 0 -> GREEN (all assigned)
+            
+            status_color = "green"
+            if item['unassigned_count'] == item['count']:
+                status_color = "red"
+            elif item['unassigned_count'] > 0:
+                status_color = "orange"
+
+            data.append({
+                "date": item['import_batch'].strftime("%Y-%m-%d") if item['import_batch'] else "N/A",
+                "time": item['import_batch'].strftime("%I:%M %p") if item['import_batch'] else "N/A",
+                "language": item['language__name'] or "General",
+                "count": item['count'],
+                "actioned_count": item['count'] - item['unassigned_count'],
+                "status": status_color
+            })
+
+        return Response({"status": "success", "data": data})
